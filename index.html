@@ -1,0 +1,1054 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Super Ace Cascading Slot (Balanced)</title>
+    <!-- Load Tailwind CSS for utility classes and basic layout -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700;900&display=swap" rel="stylesheet">
+
+    <!-- Load Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Gamitin ang global variables na galing sa Canvas environment
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db, auth;
+        let userId = null;
+        let isAuthReady = false;
+
+        // Configuration
+        const INITIAL_BALANCE = 5000;
+        const STANDARD_SYMBOLS = ['J', 'Q', 'K', 'A', 'HEART', 'CLUBS', 'DIAMOND']; // Mga simbolo para sa cash win
+        const SYMBOLS = [...STANDARD_SYMBOLS, 'SCATTER', 'WILD']; // Lahat ng simbolo
+        const REEL_CONFIG = { rows: 4, cols: 5 }; // 4 na makikita na row, 5 na column
+
+        // BALANCED SYMBOL WEIGHTS: Mas mataas ang weights ng Low-Paying Symbols (J, Q, K, A)
+        // Mas madalas lalabas ang Low-Paying -> Mas madalas manalo -> Low Volatility feel.
+        const SYMBOL_WEIGHTS = {
+            'J': 18, 'Q': 18, 'K': 15, 'A': 15, // Mas mataas na weights
+            'HEART': 10, 'CLUBS': 10, 'DIAMOND': 8,
+            'SCATTER': 4, // Mas mababa ang chance lumabas ng SCATTER (bihira ang Free Spins)
+            'WILD': 2 // Mas mababa ang chance lumabas ng WILD (bihira ang big win)
+        };
+        const WEIGHTED_SYMBOLS = [];
+        for (const symbol in SYMBOL_WEIGHTS) {
+            for (let i = 0; i < SYMBOL_WEIGHTS[symbol]; i++) {
+                WEIGHTED_SYMBOLS.push(symbol);
+            }
+        }
+
+        // Free Spin Paytable: 3+ Scatters = Free Spins
+        const FREE_SPIN_PAYOUTS = {
+            3: 10,
+            4: 15,
+            5: 20,
+            6: 25,
+        };
+
+        // BALANCED PAYTABLE (Payout is per bet unit)
+        // Bahagyang binabaan ang payouts para masiguradong may House Edge (RTP < 100%)
+        const PAYTABLE = {
+            'J':     { 3: 0.1, 4: 0.3, 5: 0.8 }, // Mas mababa
+            'Q':     { 3: 0.1, 4: 0.3, 5: 0.8 }, // Mas mababa
+            'K':     { 3: 0.2, 4: 0.5, 5: 1.2 },
+            'A':     { 3: 0.2, 4: 0.5, 5: 1.2 },
+            'HEART': { 3: 0.4, 4: 0.8, 5: 2.0 },
+            'CLUBS': { 3: 0.4, 4: 0.8, 5: 2.0 },
+            'DIAMOND': { 3: 0.6, 4: 1.2, 5: 3.5 },
+            'SCATTER': { 3: 1.5, 4: 4, 5: 8 } // Binabaan din ang Scatter payout
+        };
+        
+        // Multipliers for consecutive cascading wins
+        const CASCADE_MULTIPLIERS = [1, 2, 3, 5, 10]; // 1st win (1x), 2nd (2x), 3rd (3x), 4th+ (5x)
+
+        let state = {
+            balance: INITIAL_BALANCE,
+            betAmount: 10,
+            isSpinning: false,
+            lastWin: 0,
+            totalSpinWin: 0, 
+            freeSpins: 0, 
+            freeSpinMultiplier: 1, 
+            cascadeMultiplier: 1, 
+            isAutoSpinning: false,    
+            isQuickSpin: false,      
+        };
+        let autoSpinInterval = null;
+
+        // DOM Elements (The same as before)
+        const balanceEl = document.getElementById('balance-amount');
+        const betEl = document.getElementById('bet-amount');
+        const winEl = document.getElementById('win-amount');
+        const freeSpinsEl = document.getElementById('free-spins-amount');
+        const multiplierEl = document.getElementById('multiplier-amount'); 
+        const spinButton = document.getElementById('spin-button');
+        const autoSpinButton = document.getElementById('auto-spin-button'); 
+        const quickSpinToggle = document.getElementById('quick-spin-toggle'); 
+        const messageBox = document.getElementById('message-box');
+        const gameBoard = document.getElementById('game-board');
+
+        // --- Firebase Setup and Data Management (No changes needed) ---
+
+        const getUserDataRef = (uid) => {
+            // Private user data path
+            return doc(db, `artifacts/${appId}/users/${uid}/userData/slotData`);
+        };
+
+        const initializeFirebase = async () => {
+            try {
+                if (Object.keys(firebaseConfig).length === 0) {
+                    console.error("Firebase config is missing. Using local storage as fallback.");
+                    initializeLocalState();
+                    return;
+                }
+
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                setLogLevel('debug');
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        console.log("Authenticated with UID:", userId);
+                        isAuthReady = true;
+                        
+                        subscribeToState();
+                    } else {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(auth, initialAuthToken);
+                        } else {
+                            await signInAnonymously(auth);
+                        }
+                    }
+                });
+            } catch (error) {
+                console.error("Error initializing Firebase:", error);
+                initializeLocalState();
+            }
+        };
+
+        const subscribeToState = () => {
+            if (!db || !userId) return;
+            const docRef = getUserDataRef(userId);
+
+            onSnapshot(docRef, (docSnap) => {
+                if (docSnap.exists()) {
+                    const data = docSnap.data();
+                    state.balance = data.balance || INITIAL_BALANCE;
+                    state.betAmount = data.betAmount || 10;
+                    state.freeSpins = data.freeSpins || 0; 
+                    state.freeSpinMultiplier = data.freeSpinMultiplier || 1;
+                    state.cascadeMultiplier = data.cascadeMultiplier || 1; 
+                    state.isQuickSpin = data.isQuickSpin || false; 
+                    state.totalSpinWin = data.totalSpinWin || 0;
+                    
+                    updateUI();
+                } else {
+                    saveState();
+                }
+            }, (error) => {
+                console.error("Error subscribing to Firestore:", error);
+            });
+        };
+
+        const saveState = async () => {
+            if (!db || !userId || !isAuthReady) return;
+            try {
+                const docRef = getUserDataRef(userId);
+                await setDoc(docRef, {
+                    balance: state.balance,
+                    betAmount: state.betAmount,
+                    freeSpins: state.freeSpins, 
+                    freeSpinMultiplier: state.freeSpinMultiplier, 
+                    cascadeMultiplier: state.cascadeMultiplier,
+                    isQuickSpin: state.isQuickSpin,
+                    totalSpinWin: state.totalSpinWin,
+                }, { merge: true });
+            } catch (error) {
+                console.error("Error saving state to Firestore:", error);
+            }
+        };
+
+        const initializeLocalState = () => {
+            console.warn("Running in local mode. State will not persist with Firebase.");
+            isAuthReady = true;
+            userId = 'local-user';
+            
+            const localState = JSON.parse(localStorage.getItem('slotState')) || {};
+            state.balance = localState.balance || INITIAL_BALANCE;
+            state.betAmount = localState.betAmount || 10;
+            state.freeSpins = localState.freeSpins || 0;
+            state.freeSpinMultiplier = localState.freeSpinMultiplier || 1;
+            state.cascadeMultiplier = localState.cascadeMultiplier || 1;
+            state.isQuickSpin = localState.isQuickSpin || false;
+            state.totalSpinWin = localState.totalSpinWin || 0;
+            updateUI();
+        };
+
+        const saveLocalState = () => {
+            localStorage.setItem('slotState', JSON.stringify({
+                balance: state.balance,
+                betAmount: state.betAmount,
+                freeSpins: state.freeSpins,
+                freeSpinMultiplier: state.freeSpinMultiplier,
+                cascadeMultiplier: state.cascadeMultiplier,
+                isQuickSpin: state.isQuickSpin,
+                totalSpinWin: state.totalSpinWin,
+            }));
+        };
+
+        // --- Game Logic (Same as V2, but uses the new weights/paytable) ---
+
+        // Kumukuha ng random symbol base sa weights (para sa RTP/Profit)
+        const getRandomSymbol = () => {
+            const index = Math.floor(Math.random() * WEIGHTED_SYMBOLS.length);
+            return WEIGHTED_SYMBOLS[index];
+        };
+
+        // Generates 20 symbols, representing 5 reels of 4 visible symbols each
+        const generateResult = () => {
+            const result = [];
+            for (let i = 0; i < REEL_CONFIG.rows * REEL_CONFIG.cols; i++) {
+                result.push(getRandomSymbol());
+            }
+            return result;
+        };
+        
+        // Utility to map 1D index (0-19) to 2D coordinates [row, col]
+        const indexToCoords = (index) => ({
+            row: index % REEL_CONFIG.rows, 
+            col: Math.floor(index / REEL_CONFIG.rows) 
+        });
+        
+        const getSymbolAt = (result, row, col) => {
+            // Converts [row, col] back to 1D index
+            const index = col * REEL_CONFIG.rows + row;
+            return result[index];
+        };
+
+        // Implements 243 Ways Win Logic (Adjacent Reel Match)
+        const checkWins243 = (result) => {
+            let totalWin = 0;
+            const winningPositions = new Set(); 
+            
+            // Loop through all standard paying symbols (pati na rin ang SCATTER)
+            for (const symbol of [...STANDARD_SYMBOLS, 'SCATTER']) {
+                // Tignan ang 3, 4, at 5 na magkakasunod na reel
+                for (let length = 3; length <= REEL_CONFIG.cols; length++) {
+                    const startCol = 0;
+                    
+                    // Kuhanin ang lahat ng possible matching symbols sa startCol
+                    const matchesInStartCol = [];
+                    for (let r = 0; r < REEL_CONFIG.rows; r++) {
+                        const currentSymbol = getSymbolAt(result, r, startCol);
+                        // Ang WILD ay pumapalit sa lahat ng STANDARD SYMBOLS
+                        const isMatch = currentSymbol === symbol || (currentSymbol === 'WILD' && STANDARD_SYMBOLS.includes(symbol));
+
+                        if (isMatch || (symbol === 'SCATTER' && currentSymbol === 'SCATTER')) {
+                            matchesInStartCol.push({ row: r, col: startCol, symbol: currentSymbol });
+                        }
+                    }
+
+                    if (matchesInStartCol.length === 0) continue;
+
+                    // Recursive check to find combinations across adjacent reels
+                    const findCombinations = (currentCol, currentMatches) => {
+                        if (currentCol >= startCol + length) {
+                            // Nakita ang winning combination!
+                            const symbolPaytable = PAYTABLE[symbol];
+                            if (symbolPaytable && symbolPaytable[length]) {
+                                // I-multiply ang bilang ng matches sa bawat reel
+                                let combinationMultiplier = 1;
+                                currentMatches.forEach(matchGroup => {
+                                    combinationMultiplier *= matchGroup.length;
+                                });
+
+                                const winAmount = state.betAmount * symbolPaytable[length] * combinationMultiplier;
+                                totalWin += winAmount;
+
+                                // Mark winning positions
+                                currentMatches.flat().forEach(match => {
+                                    winningPositions.add(match.col * REEL_CONFIG.rows + match.row);
+                                });
+                            }
+                            return;
+                        }
+                        
+                        const nextColMatches = [];
+                        for (let r = 0; r < REEL_CONFIG.rows; r++) {
+                            const currentSymbol = getSymbolAt(result, r, currentCol);
+                            // Ang WILD ay pumapalit sa lahat ng STANDARD SYMBOLS
+                            const isMatch = currentSymbol === symbol || (currentSymbol === 'WILD' && STANDARD_SYMBOLS.includes(symbol));
+                            
+                            if (isMatch || (symbol === 'SCATTER' && currentSymbol === 'SCATTER')) {
+                                nextColMatches.push({ row: r, col: currentCol, symbol: currentSymbol });
+                            }
+                        }
+
+                        if (nextColMatches.length > 0) {
+                            // If we match the first reel, we proceed to the next column
+                            findCombinations(currentCol + 1, [...currentMatches, nextColMatches]);
+                        } else {
+                             // If we don't find a match in this column, we stop checking for this length.
+                        }
+                    };
+
+                    // Initial call to check for 3, 4, or 5 symbol wins
+                    // We check each length independently starting from the second reel (startCol + 1)
+                    if (length === 3) {
+                       const matchesInCol2 = [];
+                        for (let r = 0; r < REEL_CONFIG.rows; r++) {
+                            const currentSymbol = getSymbolAt(result, r, startCol + 1);
+                            const isMatch = currentSymbol === symbol || (currentSymbol === 'WILD' && STANDARD_SYMBOLS.includes(symbol));
+                            if (isMatch || (symbol === 'SCATTER' && currentSymbol === 'SCATTER')) {
+                                matchesInCol2.push({ row: r, col: startCol + 1, symbol: currentSymbol });
+                            }
+                        }
+                        if (matchesInCol2.length > 0) {
+                            findCombinations(startCol + 2, [matchesInStartCol, matchesInCol2]);
+                        }
+                    }
+                    if (length === 4) {
+                       const matchesInCol2 = [];
+                        for (let r = 0; r < REEL_CONFIG.rows; r++) {
+                            const currentSymbol = getSymbolAt(result, r, startCol + 1);
+                            const isMatch = currentSymbol === symbol || (currentSymbol === 'WILD' && STANDARD_SYMBOLS.includes(symbol));
+                            if (isMatch || (symbol === 'SCATTER' && currentSymbol === 'SCATTER')) {
+                                matchesInCol2.push({ row: r, col: startCol + 1, symbol: currentSymbol });
+                            }
+                        }
+                         if (matchesInCol2.length > 0) {
+                            findCombinations(startCol + 2, [matchesInStartCol, matchesInCol2]);
+                        }
+                    }
+                    if (length === 5) {
+                       const matchesInCol2 = [];
+                        for (let r = 0; r < REEL_CONFIG.rows; r++) {
+                            const currentSymbol = getSymbolAt(result, r, startCol + 1);
+                            const isMatch = currentSymbol === symbol || (currentSymbol === 'WILD' && STANDARD_SYMBOLS.includes(symbol));
+                            if (isMatch || (symbol === 'SCATTER' && currentSymbol === 'SCATTER')) {
+                                matchesInCol2.push({ row: r, col: startCol + 1, symbol: currentSymbol });
+                            }
+                        }
+                         if (matchesInCol2.length > 0) {
+                            findCombinations(startCol + 2, [matchesInStartCol, matchesInCol2]);
+                        }
+                    }
+                }
+            }
+
+            // Total SCATTER count for Free Spins trigger
+            const scatterCount = result.filter(symbol => symbol === 'SCATTER').length;
+
+            return { totalWin, winningPositions, scatterCount };
+        };
+
+
+        // Cascading/Tumbling Logic
+        const tumbleReels = (currentSymbols, winningPositions) => {
+            const newSymbols = [...currentSymbols];
+            const REEL_HEIGHT = REEL_CONFIG.rows;
+
+            // Step 1: Remove winning symbols (set to null/empty slot)
+            winningPositions.forEach(index => {
+                newSymbols[index] = null;
+            });
+
+            // Step 2 & 3: Shift down non-winning symbols and generate new top symbols
+            for (let col = 0; col < REEL_CONFIG.cols; col++) {
+                const column = [];
+                // Extract symbols for the current column
+                for (let r = 0; r < REEL_HEIGHT; r++) {
+                    column.push(newSymbols[col * REEL_HEIGHT + r]);
+                }
+                
+                // Filter out nulls (winning positions)
+                const nonWinningSymbols = column.filter(symbol => symbol !== null);
+                const emptySlots = REEL_HEIGHT - nonWinningSymbols.length;
+
+                // Create the new column: New symbols on top, followed by shifted existing symbols
+                const newColumn = [];
+                for (let i = 0; i < emptySlots; i++) {
+                    newColumn.push(getRandomSymbol()); // Fill from the top
+                }
+                newColumn.push(...nonWinningSymbols); // Add shifted symbols
+
+                // Update the main symbol array (newSymbols)
+                for (let r = 0; r < REEL_HEIGHT; r++) {
+                    newSymbols[col * REEL_HEIGHT + r] = newColumn[r];
+                }
+            }
+            return newSymbols;
+        };
+
+        // Renders the current 1D array of symbols to the reels immediately (Used for Tumbles)
+        const renderImmediate = (symbols) => {
+            const REEL_HEIGHT = REEL_CONFIG.rows;
+            for (let col = 0; col < REEL_CONFIG.cols; col++) {
+                const stripEl = document.getElementById(`reel-strip-${col}`);
+                let reelContent = '';
+                for (let r = 0; r < REEL_HEIGHT; r++) {
+                    reelContent += getSymbolContent(symbols[col * REEL_HEIGHT + r]);
+                }
+                // Stop all transitions and snap to the new content
+                stripEl.style.transition = 'none';
+                stripEl.style.transform = `translateY(0px)`;
+                stripEl.innerHTML = reelContent;
+            }
+        };
+
+        // Renders the Tumble Animation (fast visual update)
+        const renderTumbleAnimation = (symbols, winningPositions) => {
+            // Gumawa ng mabilis na animation para ipakita ang panalo bago mag-cascade
+            const duration = state.isQuickSpin ? 100 : 800;
+            
+            // 1. Highlight winning positions briefly
+            winningPositions.forEach(index => {
+                const col = indexToCoords(index).col;
+                const row = indexToCoords(index).row;
+                const reelStrip = document.getElementById(`reel-strip-${col}`);
+                const symbolEl = reelStrip.children[row];
+                if(symbolEl) symbolEl.classList.add('winning-symbol-highlight');
+            });
+            
+            return new Promise(resolve => {
+                setTimeout(() => {
+                    // 2. Clear highlights
+                    winningPositions.forEach(index => {
+                        const col = indexToCoords(index).col;
+                        const row = indexToCoords(index).row;
+                        const reelStrip = document.getElementById(`reel-strip-${col}`);
+                        const symbolEl = reelStrip.children[row];
+                        if(symbolEl) symbolEl.classList.remove('winning-symbol-highlight');
+                    });
+                    resolve();
+                }, duration);
+            });
+        };
+        
+        // --- Auto Spin/Quick Spin Logic (Remains the same) ---
+        
+        const checkAutoSpinStop = () => {
+            if (state.balance < state.betAmount && state.freeSpins === 0) {
+                toggleAutoSpin(false);
+                showMessage("Auto Spin HININTO: Kulang sa balanse para sa susunod na taya.");
+                return;
+            }
+
+            if (state.isAutoSpinning) {
+                autoSpinInterval = setTimeout(handleSpin, state.isQuickSpin ? 200 : 500); 
+            }
+        };
+
+        const toggleAutoSpin = (forceStop = null) => {
+            if (forceStop !== null) {
+                state.isAutoSpinning = forceStop;
+            } else {
+                state.isAutoSpinning = !state.isAutoSpinning;
+            }
+
+            if (state.isAutoSpinning) {
+                if (state.balance < state.betAmount && state.freeSpins === 0) {
+                     state.isAutoSpinning = false;
+                     showMessage("Kulang sa balanse para simulan ang Auto Spin!", true);
+                } else {
+                    showMessage("Auto Spin NAKA-ON!");
+                    handleSpin(); 
+                }
+            } else {
+                showMessage("Auto Spin NAKA-OFF.");
+                clearTimeout(autoSpinInterval);
+            }
+            updateUI();
+        };
+
+        const toggleQuickSpin = () => {
+            state.isQuickSpin = !state.isQuickSpin;
+            showMessage(state.isQuickSpin ? "Quick Spin NAKA-ON (Mabilisang Ikot)." : "Quick Spin NAKA-OFF (May Animation).");
+            updateUI();
+            (db && userId ? saveState : saveLocalState)();
+        };
+
+
+        // --- User Interaction Handlers (Same as V2) ---
+
+        const handleSpin = () => {
+            if (state.isAutoSpinning && event.target.id === 'spin-button') {
+                toggleAutoSpin(false);
+                return;
+            }
+            
+            if (state.isSpinning || (state.balance < state.betAmount && state.freeSpins === 0)) {
+                if (!state.isAutoSpinning) {
+                    showMessage("Umiikot pa o Kulang sa balanse!", true);
+                }
+                return;
+            }
+
+            const isFreeSpin = state.freeSpins > 0;
+            
+            if (isFreeSpin) {
+                state.freeSpins--;
+                showMessage(`FREE SPIN! ${state.freeSpins} natitira. Multiplier: ${state.freeSpinMultiplier}x`);
+            } else {
+                state.balance -= state.betAmount;
+                state.freeSpinMultiplier = 1; 
+                state.cascadeMultiplier = 1;
+                state.totalSpinWin = 0; 
+                showMessage("Umiikot...");
+            }
+            
+            state.lastWin = 0;
+            state.isSpinning = true;
+            updateUI();
+            (db && userId ? saveState : saveLocalState)();
+
+            startSpinningAnimation().then(initialResult => {
+                runCascades(initialResult);
+            });
+        };
+        
+        // Main Cascade Loop (Same as V2)
+        const runCascades = (currentResult, cascadeCount = 0) => {
+            // 1. Check for Wins
+            const { totalWin, winningPositions, scatterCount } = checkWins243(currentResult);
+            
+            if (totalWin > 0) {
+                cascadeCount++; 
+                
+                const multIndex = Math.min(cascadeCount, CASCADE_MULTIPLIERS.length) - 1;
+                state.cascadeMultiplier = state.freeSpins > 0 ? CASCADE_MULTIPLIERS[multIndex] * state.freeSpinMultiplier : CASCADE_MULTIPLIERS[multIndex];
+                
+                const finalWin = totalWin * state.cascadeMultiplier;
+                
+                state.totalSpinWin += finalWin;
+                state.lastWin = finalWin;
+                state.balance += finalWin;
+
+                let message = `Cascade ${cascadeCount}: ${state.cascadeMultiplier}x Multiplier! Panalo: $${finalWin.toFixed(2)}`;
+
+                let freeSpinsAwarded = 0;
+                if (scatterCount >= 3 && cascadeCount === 1) { 
+                    freeSpinsAwarded = FREE_SPIN_PAYOUTS[scatterCount] || FREE_SPIN_PAYOUTS[6]; 
+                    state.freeSpins += freeSpinsAwarded;
+                    state.freeSpinMultiplier = 2; // Simulan sa 2x
+                    message += ` (+${freeSpinsAwarded} FREE SPINS!)`;
+                }
+
+                showMessage(message);
+                updateUI();
+                (db && userId ? saveState : saveLocalState)();
+
+                // 2. Render Win and Tumble
+                renderTumbleAnimation(currentResult, winningPositions).then(() => {
+                    const nextResult = tumbleReels(currentResult, winningPositions);
+                    renderImmediate(nextResult);
+                    
+                    // 3. Continue Cascade Loop
+                    setTimeout(() => runCascades(nextResult, cascadeCount), state.isQuickSpin ? 50 : 300);
+                });
+
+            } else {
+                // No more wins, spin sequence finished
+                state.isSpinning = false;
+                state.cascadeMultiplier = 1; 
+                
+                const finalMessage = state.totalSpinWin > 0 
+                    ? `TAPOS NA! Kabuuang Panalo: $${state.totalSpinWin.toFixed(2)}`
+                    : "Subukan ulit!";
+
+                showMessage(finalMessage);
+                updateUI();
+                (db && userId ? saveState : saveLocalState)();
+
+                // Check for auto spin continuation
+                if (state.isAutoSpinning) {
+                    checkAutoSpinStop();
+                }
+            }
+        };
+
+
+        const startSpinningAnimation = () => {
+            const spinDuration = state.isQuickSpin ? 50 : 3500; 
+            const finalResult = generateResult(); 
+            // Use the responsive height for cellHeight
+            const cellHeight = window.innerWidth <= 480 ? 80 : 100; 
+            const stopCount = state.isQuickSpin ? 1 : 30; 
+
+            const finalReels = [];
+            for(let i = 0; i < REEL_CONFIG.cols; i++) {
+                finalReels.push(finalResult.slice(i * REEL_CONFIG.rows, (i + 1) * REEL_CONFIG.rows));
+            }
+            
+            const promises = finalReels.map((reelSymbols, colIndex) => {
+                const stripEl = document.getElementById(`reel-strip-${colIndex}`);
+                
+                let reelContent = '';
+                for (let i = 0; i < stopCount; i++) {
+                    reelContent += getSymbolContent(getRandomSymbol());
+                }
+                
+                reelSymbols.forEach(symbol => {
+                    reelContent += getSymbolContent(symbol);
+                });
+                
+                stripEl.innerHTML = reelContent;
+                
+                const targetY = - (stopCount * cellHeight);
+
+                stripEl.style.transition = 'none';
+                stripEl.style.transform = `translateY(0px)`; 
+
+                stripEl.offsetHeight; 
+
+                const stopDelay = state.isQuickSpin ? 0 : colIndex * 150; 
+                const reelDuration = spinDuration - stopDelay;
+                
+                return new Promise(resolve => {
+                    setTimeout(() => {
+                        const easing = state.isQuickSpin ? 'ease-in-out' : 'cubic-bezier(0.1, 0.9, 0.4, 1.0)';
+                        stripEl.style.transition = `transform ${reelDuration}ms ${easing}`;
+                        stripEl.style.transform = `translateY(${targetY}px)`;
+
+                        setTimeout(() => {
+                            resolve(reelSymbols);
+                        }, reelDuration + (state.isQuickSpin ? 20 : 50)); 
+                    }, stopDelay);
+                });
+            });
+
+            return Promise.all(promises).then(columnResults => {
+                return columnResults.flat();
+            });
+        };
+        
+        // Renders the HTML content for a single symbol
+        const getSymbolContent = (symbol) => {
+            let content;
+            // Use responsive classes
+            const baseClass = 'symbol-icon text-5xl sm:text-5xl'; 
+            
+            switch (symbol) {
+                case '?': content = `<span class="${baseClass} text-gray-500">?</span>`; break;
+                case 'J': content = `<span class="${baseClass} text-yellow-300">J</span>`; break;
+                case 'Q': content = `<span class="${baseClass} text-yellow-300">Q</span>`; break;
+                case 'K': content = `<span class="${baseClass} text-yellow-300">K</span>`; break;
+                case 'A': content = `<span class="${baseClass} text-yellow-300">A</span>`; break;
+                case 'HEART': content = `<span class="${baseClass} text-red-600">♥</span>`; break;
+                case 'CLUBS': content = `<span class="${baseClass} text-gray-800">♣</span>`; break;
+                case 'DIAMOND': content = `<span class="${baseClass} text-red-600">♦</span>`; break;
+                case 'SCATTER': 
+                    // Scatter Coin (using placeholder image)
+                    content = `
+                        <div class="absolute inset-0 flex flex-col items-center justify-center p-2">
+                            <img src="https://placehold.co/60x60/FFD700/000?text=$" alt="Scatter Coin" class="symbol-img w-16 h-16 rounded-full shadow-lg border-2 border-yellow-200" onerror="this.src='https://placehold.co/60x60/FFD700/000?text=S'">
+                            <span class="text-sm font-black absolute bottom-1" style="color:#FF4500; text-shadow: -1px 0 #FFD700, 0 1px #FFD700, 1px 0 #FFD700, 0 -1px #FFD700;">SCATTER</span>
+                        </div>
+                    `;
+                    break;
+                case 'WILD':
+                    // WILD Symbol
+                    content = `
+                        <div class="absolute inset-0 flex flex-col items-center justify-center p-2">
+                            <img src="https://placehold.co/60x60/3CB371/000?text=W" alt="WILD Symbol" class="symbol-img w-16 h-16 rounded-full shadow-lg border-2 border-green-200" onerror="this.src='https://placehold.co/60x60/3CB371/000?text=W'">
+                            <span class="text-sm font-black absolute bottom-1" style="color:#FFFFFF; text-shadow: -1px 0 #3CB371, 0 1px #3CB371, 1px 0 #3CB371, 0 -1px #3CB371;">WILD</span>
+                        </div>
+                    `;
+                    break;
+                default: content = `<span class="${baseClass}">${symbol}</span>`;
+            }
+            
+            // Each symbol is wrapped in a container for the strip
+            return `<div class="symbol-item ${symbol === 'SCATTER' ? 'scatter-highlight' : ''} ${symbol === 'WILD' ? 'wild-highlight' : ''}">${content}</div>`;
+        };
+
+        // Initializes the 5 reel columns (viewports)
+        const initializeReels = (initialSymbol = '?') => {
+            gameBoard.innerHTML = '';
+            for (let col = 0; col < REEL_CONFIG.cols; col++) {
+                const columnEl = document.createElement('div');
+                columnEl.className = 'reel-column';
+                
+                const stripEl = document.createElement('div');
+                stripEl.className = 'reel-strip';
+                stripEl.id = `reel-strip-${col}`;
+                
+                // Add 4 initial symbols (placeholders)
+                let initialContent = '';
+                for(let i = 0; i < REEL_CONFIG.rows; i++) {
+                    initialContent += getSymbolContent(initialSymbol);
+                }
+                stripEl.innerHTML = initialContent;
+                
+                columnEl.appendChild(stripEl);
+                gameBoard.appendChild(columnEl);
+            }
+        };
+
+        const updateUI = () => {
+            balanceEl.textContent = state.balance.toFixed(2);
+            betEl.textContent = state.betAmount.toFixed(2);
+            winEl.textContent = state.totalSpinWin.toFixed(2); 
+            freeSpinsEl.textContent = state.freeSpins; 
+            
+            const currentMultiplier = state.freeSpins > 0 ? (state.cascadeMultiplier > 1 ? state.cascadeMultiplier : state.freeSpinMultiplier) : state.cascadeMultiplier;
+            multiplierEl.textContent = `${currentMultiplier}x`; 
+            
+            quickSpinToggle.checked = state.isQuickSpin; 
+            
+            const canSpin = state.balance >= state.betAmount || state.freeSpins > 0;
+            
+            // I-update ang Spin Button
+            if (state.isAutoSpinning) {
+                spinButton.textContent = 'STOP AUTO';
+                spinButton.disabled = false;
+                spinButton.classList.add('bg-red-600', 'hover:bg-red-700');
+                spinButton.classList.remove('bg-gray-700');
+            } else {
+                spinButton.textContent = state.freeSpins > 0 ? `FREE SPIN (${state.freeSpins})` : 'SPIN';
+                spinButton.disabled = state.isSpinning || !canSpin;
+                spinButton.classList.toggle('opacity-50', spinButton.disabled);
+                spinButton.classList.remove('bg-red-600', 'hover:bg-red-700');
+            }
+            
+            // I-update ang Auto Spin Button
+            autoSpinButton.textContent = state.isAutoSpinning ? 'STOP' : 'AUTO SPIN';
+            autoSpinButton.classList.toggle('bg-red-500', state.isAutoSpinning);
+            autoSpinButton.classList.toggle('bg-gray-700', !state.isAutoSpinning);
+            
+            // Highlight ang Multiplier kung active (> 1)
+            multiplierEl.classList.toggle('text-yellow-400', currentMultiplier > 1);
+            multiplierEl.classList.toggle('text-purple-300', currentMultiplier <= 1);
+        };
+
+        const showMessage = (message, isError = false) => {
+            messageBox.textContent = message;
+            messageBox.classList.remove('text-green-400', 'text-red-400', 'text-blue-300', 'text-white', 'font-extrabold', 'text-lg');
+            if (isError) {
+                messageBox.classList.add('text-red-400');
+            } else if (state.totalSpinWin > 0 && !state.isSpinning) { 
+                messageBox.classList.add('text-green-400', 'font-extrabold', 'text-lg');
+            } else if (state.freeSpins > 0 && !state.isSpinning) {
+                 messageBox.classList.add('text-blue-300', 'font-extrabold');
+            } else {
+                 messageBox.classList.add('text-white');
+            }
+        };
+        
+        // --- Bet Control Handlers ---
+        
+        const setBet = (newBet) => {
+            if (state.isAutoSpinning) {
+                showMessage("I-hinto muna ang Auto Spin bago baguhin ang taya.", true);
+                return;
+            }
+            
+            if (newBet > 0 && newBet <= state.balance) {
+                state.betAmount = newBet;
+                updateUI();
+                (db && userId ? saveState : saveLocalState)();
+            } else if (newBet > state.balance) {
+                showMessage("Hindi pwedeng tumaya ng mas malaki sa iyong balanse!", true);
+            } else {
+                showMessage("Mali ang halaga ng taya!", true);
+            }
+        };
+
+        // Attach listeners on window load
+        window.onload = () => {
+            initializeFirebase();
+            initializeReels('?');
+            updateUI();
+
+            // Button listeners
+            spinButton.addEventListener('click', handleSpin);
+            autoSpinButton.addEventListener('click', () => toggleAutoSpin());
+            quickSpinToggle.addEventListener('change', () => toggleQuickSpin());
+            
+            // Bet controls
+            document.getElementById('bet-minus').addEventListener('click', () => {
+                setBet(Math.max(10, state.betAmount - 10)); // Min bet 10
+            });
+            document.getElementById('bet-plus').addEventListener('click', () => {
+                setBet(state.betAmount + 10);
+            });
+        };
+    </script>
+
+    <style>
+        /* Custom CSS for the Casino Theme */
+        :root {
+            --primary-color: #A0522D; /* Sienna/Wood */
+            --secondary-color: #FFD700; /* Gold */
+            --text-color: #FFFFFF;
+            --reel-bg: #1a1a1a;
+            --slot-bg: #333333;
+        }
+
+        body {
+            font-family: 'Inter', sans-serif;
+            background: linear-gradient(135deg, #1e3a8a, #0c4a6e); /* Dark blue gradient */
+            color: var(--text-color);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100dvh; /* Use dvh for better mobile support */
+            padding: 10px; /* Reduced padding for mobile */
+        }
+
+        .casino-frame {
+            background-color: var(--primary-color);
+            border: 10px solid var(--secondary-color);
+            border-radius: 20px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5), inset 0 0 15px rgba(255, 255, 255, 0.2);
+            padding: 20px;
+            max-width: 600px;
+            width: 100%;
+        }
+
+        /* --- Reel Display --- */
+        #game-board {
+            display: flex; /* Use flex to hold 5 reel columns */
+            gap: 5px;
+            background-color: var(--reel-bg);
+            padding: 10px;
+            border-radius: 10px;
+            box-shadow: inset 0 0 10px rgba(0, 0, 0, 0.8);
+            height: 400px; /* Default height for 4 visible rows (4 * 100px) */
+            width: 100%;
+        }
+
+        .reel-column {
+            flex: 1;
+            overflow: hidden; 
+            border-radius: 5px;
+            position: relative;
+            background-color: var(--slot-bg); 
+            box-shadow: inset 0 0 5px rgba(0, 0, 0, 0.5);
+        }
+
+        .reel-strip {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+        }
+
+        .symbol-item {
+            height: 100px; /* Default height */
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 2.5rem; /* Default font size */
+            font-weight: 700;
+            position: relative;
+        }
+
+        /* Mobile Optimization (Max width 480px) */
+        @media (max-width: 480px) {
+            .casino-frame {
+                padding: 10px;
+                border-width: 5px;
+            }
+            
+            #game-board {
+                height: 320px; /* Reduced height for 4 rows (4 * 80px) */
+                padding: 5px;
+                gap: 3px;
+            }
+            
+            .symbol-item {
+                height: 80px; /* Reduced symbol height */
+                font-size: 2rem; /* Reduced symbol font size */
+            }
+
+            /* Adjust SCATTER/WILD image sizes */
+            .symbol-item .symbol-img {
+                width: 40px !important;
+                height: 40px !important;
+            }
+            
+            /* Adjust status panel text sizes */
+            .grid > div > div:first-child { /* Labels (e.g., BALANSE) */
+                font-size: 0.7rem;
+            }
+            .grid > div > div:nth-child(2) { /* Values (e.g., $5000.00) */
+                font-size: 1rem;
+            }
+            
+            #message-box {
+                font-size: 0.8rem;
+            }
+        }
+        
+        /* Highlight for Winning Symbols (Fade effect for cascade) */
+        @keyframes winning-fade {
+            0% { transform: scale(1); opacity: 1; background-color: rgba(255, 255, 255, 0.3); }
+            50% { transform: scale(1.1); opacity: 0.8; background-color: rgba(255, 255, 255, 0.5); }
+            100% { transform: scale(0.9); opacity: 0; background-color: rgba(255, 255, 255, 0); }
+        }
+
+        .winning-symbol-highlight {
+            animation: winning-fade 0.5s ease-in-out forwards;
+        }
+
+        .scatter-highlight {
+            background: linear-gradient(45deg, #ffd700, #ff8c00);
+            box-shadow: 0 0 15px var(--secondary-color), inset 0 0 5px white;
+            color: #333;
+        }
+        
+        .wild-highlight {
+            background: linear-gradient(45deg, #3CB371, #2E8B57);
+            box-shadow: 0 0 15px #3CB371, inset 0 0 5px white;
+            color: #fff;
+        }
+        
+        /* Spin Button Styling */
+        #spin-button {
+            transition: all 0.3s ease-in-out;
+            background: linear-gradient(to right, #ff416c, #ff4b2b);
+            border: 4px solid var(--secondary-color);
+            box-shadow: 0 5px 15px rgba(0, 0, 0, 0.3);
+            font-weight: 900;
+            text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.5);
+        }
+
+        #spin-button:hover:not(:disabled) {
+            transform: scale(1.05);
+            box-shadow: 0 8px 20px rgba(255, 75, 43, 0.7);
+        }
+
+        #spin-button:disabled {
+            background: #4a4a4a;
+            border-color: #666;
+            cursor: not-allowed;
+        }
+
+        /* Bet controls styling */
+        .bet-control-btn {
+            background-color: #555;
+            border: 2px solid #999;
+            width: 30px;
+            height: 30px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: background-color 0.2s;
+        }
+        .bet-control-btn:hover {
+            background-color: #777;
+        }
+
+        .value-display {
+            background-color: #000;
+            color: var(--secondary-color);
+            padding: 5px 10px;
+            border-radius: 5px;
+            font-weight: 700;
+            min-width: 100px;
+            text-align: center;
+            border: 2px solid var(--secondary-color);
+        }
+
+        /* Quick Spin Toggle CSS */
+        #quick-spin-toggle:checked ~ .block {
+            background-color: #10b981; /* Emerald green */
+        }
+
+        #quick-spin-toggle:checked ~ .dot {
+            transform: translateX(100%);
+            background-color: #fff;
+        }
+    </style>
+</head>
+<body>
+    <div class="casino-frame">
+        <h1 class="text-3xl sm:text-4xl font-black text-center mb-4 uppercase tracking-widest text-shadow-lg" style="color: var(--secondary-color);">
+            Super Ace Cascading Slot
+        </h1>
+        
+        <!-- Status Panel -->
+        <div class="grid grid-cols-3 justify-between items-center bg-gray-900/70 p-4 rounded-xl mb-4 border border-yellow-500/50 shadow-inner">
+            <div class="text-center">
+                <div class="text-sm font-light text-gray-300">BALANSE</div>
+                <div id="balance-amount" class="text-xl font-extrabold text-green-400">$5000.00</div>
+            </div>
+            
+            <div class="text-center">
+                <div class="text-sm font-light text-gray-300">FREE SPINS</div>
+                <div id="free-spins-amount" class="text-xl font-extrabold text-blue-300">0</div>
+            </div>
+            
+            <div class="text-center">
+                <div class="text-sm font-light text-gray-300">MULTIPLIER</div>
+                <div id="multiplier-amount" class="text-xl font-extrabold text-purple-300">1x</div>
+            </div>
+        </div>
+
+        <!-- Win/Message Panel -->
+        <div class="flex flex-col sm:flex-row justify-between items-center bg-gray-900/70 p-2 rounded-xl mb-4 border border-red-500/50 shadow-inner">
+            <div class="text-center w-full sm:w-1/2 mb-1 sm:mb-0">
+                <div class="text-sm font-light text-gray-300">KABUUANG PANALO</div>
+                <div id="win-amount" class="text-xl font-extrabold text-red-400">$0.00</div>
+            </div>
+            <div id="message-box" class="text-center h-8 text-white font-medium w-full sm:w-1/2">
+                Handa na para umikot!
+            </div>
+        </div>
+
+        <!-- Game Board (Reels) -->
+        <div id="game-board">
+            <!-- Reels will be initialized as 5 vertical columns by JavaScript -->
+        </div>
+        
+        <!-- Controls Panel -->
+        <div class="flex flex-col items-center gap-4 mt-6">
+            
+            <!-- Spin Button -->
+            <button id="spin-button" class="w-full max-w-xs py-4 text-2xl text-white rounded-full transition-all duration-300" disabled>
+                SPIN
+            </button>
+
+            <!-- Auto Spin and Quick Spin Controls -->
+            <div class="flex items-center space-x-4 w-full max-w-xs justify-between">
+                <button id="auto-spin-button" class="py-2 px-4 rounded-lg text-white font-bold transition-colors duration-200 bg-gray-700">
+                    AUTO SPIN
+                </button>
+                
+                <label for="quick-spin-toggle" class="flex items-center cursor-pointer">
+                    <span class="mr-2 text-sm text-gray-300">QUICK SPIN</span>
+                    <div class="relative">
+                        <input type="checkbox" id="quick-spin-toggle" class="sr-only">
+                        <div class="block bg-gray-600 w-10 h-6 rounded-full transition-colors duration-200"></div>
+                        <div class="dot absolute left-1 top-1 bg-white w-4 h-4 rounded-full transition duration-200"></div>
+                    </div>
+                </label>
+            </div>
+
+
+            <!-- Bet Controls -->
+            <div class="flex items-center space-x-4">
+                <button id="bet-minus" class="bet-control-btn text-xl">-</button>
+                <div class="flex flex-col items-center">
+                    <span class="text-xs font-light text-gray-300">HALAGA NG TAYA</span>
+                    <span id="bet-amount" class="value-display text-xl">$10.00</span>
+                </div>
+                <button id="bet-plus" class="bet-control-btn text-xl">+</button>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
